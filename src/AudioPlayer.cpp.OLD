@@ -1,0 +1,304 @@
+#include "AudioPlayer.h"
+#include <iostream>
+#include <algorithm>
+#include <cstdlib>
+#include <array>
+#include <cmath>
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <sstream>
+#include <fstream>
+
+AudioPlayer::AudioPlayer(const std::string& filepath)
+    : filepath_(filepath) {
+}
+
+AudioPlayer::~AudioPlayer() {
+    stop_all();
+}
+
+float AudioPlayer::get_duration_ffprobe() const {
+    std::string cmd = "ffprobe -v error -show_entries format=duration "
+                     "-of default=noprint_wrappers=1:nokey=1 \"" + filepath_ + "\" 2>/dev/null";
+    
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) return 0.0f;
+    
+    std::array<char, 128> buffer;
+    std::string result;
+    while (fgets(buffer.data(), buffer.size(), pipe) != nullptr) {
+        result += buffer.data();
+    }
+    pclose(pipe);
+    
+    try {
+        return std::stof(result);
+    } catch (...) {
+        return 0.0f;
+    }
+}
+
+bool AudioPlayer::load() {
+    // Get duration using ffprobe
+    float duration = get_duration_ffprobe();
+    
+    if (duration <= 0.0f) {
+        std::cerr << "Error loading " << filepath_ << ": Could not determine duration" << std::endl;
+        return false;
+    }
+    
+    duration_ = duration;
+    
+    // Disable looping for short sounds
+    if (duration_ < 5.0f) {
+        loop_enabled_ = false;
+    }
+    
+    is_loaded_ = true;
+    std::cout << "Loaded: " << filepath_ << " (" << duration_ << "s)" << std::endl;
+    
+    return true;
+}
+
+void AudioPlayer::play() {
+    if (!is_loaded_) return;
+    
+    cleanup_finished_instances();
+    
+    auto instance = std::make_shared<PlaybackInstance>();
+    instance->start_time = std::chrono::high_resolution_clock::now();
+    
+    // Start playback thread
+    instance->monitor_thread = std::make_unique<std::thread>(&AudioPlayer::playback_worker, this, instance);
+    
+    {
+        std::lock_guard<std::mutex> lock(instances_mutex_);
+        instances_.push_back(instance);
+        active_instances_++;
+    }
+    
+    is_paused_ = false;
+}
+
+void AudioPlayer::playback_worker(std::shared_ptr<PlaybackInstance> instance) {
+    // Create a shell script that will run ffplay and output its PID
+    std::string temp_script = "/tmp/ffplay_" + std::to_string(getpid()) + "_" + 
+                              std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".sh";
+    
+    // Build the ffplay command
+    std::ostringstream cmd;
+    cmd << "#!/bin/bash\n";
+    cmd << "ffplay -nodisp -autoexit";
+    
+    float vol = volume_.load(std::memory_order_relaxed);
+    cmd << " -af 'volume=" << vol << "'";
+    
+    if (loop_enabled_) {
+        cmd << " -loop 0";
+    }
+    
+    cmd << " \"" << filepath_ << "\" 2>/dev/null &\n";
+    cmd << "echo $!\n";  // Output the PID
+    cmd << "wait\n";      // Wait for ffplay to finish
+    
+    // Write script to file
+    std::ofstream script_file(temp_script);
+    if (!script_file.is_open()) {
+        std::cerr << "Failed to create temp script" << std::endl;
+        active_instances_--;
+        return;
+    }
+    script_file << cmd.str();
+    script_file.close();
+    
+    // Make script executable
+    chmod(temp_script.c_str(), 0755);
+    
+    // Execute the script and capture the PID
+    FILE* pipe = popen(temp_script.c_str(), "r");
+    if (!pipe) {
+        std::cerr << "Failed to execute script" << std::endl;
+        unlink(temp_script.c_str());
+        active_instances_--;
+        return;
+    }
+    
+    // Read the ffplay PID
+    char buffer[128];
+    if (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+        instance->process_id = atoi(buffer);
+        std::cout << "Started ffplay with PID: " << instance->process_id << std::endl;
+    } else {
+        std::cerr << "Failed to get ffplay PID" << std::endl;
+        pclose(pipe);
+        unlink(temp_script.c_str());
+        active_instances_--;
+        return;
+    }
+    
+    // Monitor the process
+    while (instance->active) {
+        // Check if process still exists
+        if (kill(instance->process_id, 0) != 0) {
+            // Process finished
+            break;
+        }
+        
+        // Handle pause requests
+        if (instance->paused) {
+            kill(instance->process_id, SIGSTOP);
+            while (instance->paused && instance->active) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (instance->active) {
+                kill(instance->process_id, SIGCONT);
+            }
+        }
+        
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    
+    // Ensure process is terminated
+    if (kill(instance->process_id, 0) == 0) {
+        kill(instance->process_id, SIGTERM);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (kill(instance->process_id, 0) == 0) {
+            kill(instance->process_id, SIGKILL);
+        }
+    }
+    
+    pclose(pipe);
+    unlink(temp_script.c_str());
+    active_instances_--;
+}
+
+void AudioPlayer::pause_all() {
+    std::lock_guard<std::mutex> lock(instances_mutex_);
+    for (auto& inst : instances_) {
+        if (inst && inst->active && !inst->paused) {
+            inst->paused = true;
+            if (inst->process_id > 0) {
+                kill(inst->process_id, SIGSTOP);
+            }
+        }
+    }
+    is_paused_ = true;
+}
+
+void AudioPlayer::unpause_all() {
+    std::lock_guard<std::mutex> lock(instances_mutex_);
+    for (auto& inst : instances_) {
+        if (inst && inst->active && inst->paused) {
+            inst->paused = false;
+            if (inst->process_id > 0) {
+                kill(inst->process_id, SIGCONT);
+            }
+        }
+    }
+    is_paused_ = false;
+}
+
+void AudioPlayer::stop() {
+    std::lock_guard<std::mutex> lock(instances_mutex_);
+    if (!instances_.empty()) {
+        auto& inst = instances_.back();
+        if (inst) {
+            inst->active = false;
+            if (inst->process_id > 0) {
+                kill(inst->process_id, SIGTERM);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (kill(inst->process_id, 0) == 0) {
+                    kill(inst->process_id, SIGKILL);
+                }
+            }
+            if (inst->monitor_thread && inst->monitor_thread->joinable()) {
+                inst->monitor_thread->join();
+            }
+        }
+        instances_.pop_back();
+    }
+}
+
+void AudioPlayer::stop_all() {
+    std::lock_guard<std::mutex> lock(instances_mutex_);
+    for (auto& inst : instances_) {
+        if (inst) {
+            inst->active = false;
+            if (inst->process_id > 0) {
+                kill(inst->process_id, SIGTERM);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (kill(inst->process_id, 0) == 0) {
+                    kill(inst->process_id, SIGKILL);
+                }
+            }
+        }
+    }
+    
+    for (auto& inst : instances_) {
+        if (inst && inst->monitor_thread && inst->monitor_thread->joinable()) {
+            inst->monitor_thread->join();
+        }
+    }
+    
+    instances_.clear();
+}
+
+void AudioPlayer::cleanup_finished_instances() {
+    std::lock_guard<std::mutex> lock(instances_mutex_);
+    
+    for (auto& inst : instances_) {
+        if (inst && !inst->active && inst->monitor_thread && inst->monitor_thread->joinable()) {
+            inst->monitor_thread->join();
+        }
+    }
+    
+    instances_.erase(
+        std::remove_if(instances_.begin(), instances_.end(),
+            [](const std::shared_ptr<PlaybackInstance>& inst) {
+                return !inst || !inst->active;
+            }),
+        instances_.end()
+    );
+}
+
+void AudioPlayer::set_loop(bool enabled) {
+    loop_enabled_ = enabled;
+}
+
+void AudioPlayer::set_volume(float vol) {
+    volume_ = std::clamp(vol, 0.0f, 1.0f);
+}
+
+bool AudioPlayer::is_playing() const {
+    return active_instances_ > 0;
+}
+
+int AudioPlayer::get_play_count() const {
+    return active_instances_.load();
+}
+
+float AudioPlayer::get_position() const {
+    std::lock_guard<std::mutex> lock(instances_mutex_);
+    if (instances_.empty() || duration_ == 0.0f) return 0.0f;
+    
+    auto& first = instances_.front();
+    if (!first) return 0.0f;
+    
+    if (is_paused_) {
+        return first->pause_position;
+    }
+    
+    auto now = std::chrono::high_resolution_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - first->start_time);
+    float pos = elapsed.count() / 1000.0f;
+    
+    return fmod(pos, duration_);
+}
+
+void AudioPlayer::monitor_process(std::shared_ptr<PlaybackInstance>) {
+    // This is now integrated into playback_worker
+}

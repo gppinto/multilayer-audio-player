@@ -1,0 +1,51 @@
+# Makefile for High-Performance MP3/WAV Player
+
+CXX = g++
+CXXFLAGS = -std=c++17 -Wall -Wextra -I./include
+OPTFLAGS = -O3 -march=native -flto -ffast-math -funroll-loops -DNDEBUG
+LDFLAGS = -lpthread
+
+# Debug flags (comment out OPTFLAGS and uncomment this for debugging)
+# DEBUGFLAGS = -g -O0 -DDEBUG
+
+SRCDIR = src
+OBJDIR = build
+INCDIR = include
+
+# Source files
+SOURCES = $(SRCDIR)/main.cpp $(SRCDIR)/AudioPlayer.cpp
+OBJECTS = $(patsubst $(SRCDIR)/%.cpp,$(OBJDIR)/%.o,$(SOURCES))
+TARGET = mp3player
+
+.PHONY: all clean run
+
+all: $(TARGET)
+
+$(TARGET): $(OBJECTS)
+	@echo "Linking optimized executable..."
+	$(CXX) $(CXXFLAGS) $(OPTFLAGS) -o $@ $^ $(LDFLAGS)
+	@echo "Build complete! Run with: ./$(TARGET)"
+
+$(OBJDIR)/%.o: $(SRCDIR)/%.cpp | $(OBJDIR)
+	@echo "Compiling $<..."
+	$(CXX) $(CXXFLAGS) $(OPTFLAGS) -c $< -o $@
+
+$(OBJDIR):
+	mkdir -p $(OBJDIR)
+
+clean:
+	rm -rf $(OBJDIR) $(TARGET)
+	@echo "Clean complete."
+
+run: $(TARGET)
+	./$(TARGET)
+
+# Performance analysis
+profile: OPTFLAGS = -O3 -march=native -pg
+profile: clean all
+
+# Show compiler optimizations being used
+show-opts:
+	@echo "Optimization flags: $(OPTFLAGS)"
+	@echo "Compiler: $(CXX)"
+	@$(CXX) --version | head -1

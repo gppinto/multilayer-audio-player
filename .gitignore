@@ -1,0 +1,7 @@
+build/
+backup_*/
+*.o
+*.tar.gz
+*.mp4
+mp3player
+mp3player_gui
